@@ -114,7 +114,7 @@ keystra/
 The app is a static bundle (`dist/`) and is deployed to two hosts from the same code:
 
 - **GitHub Pages** — every push to `main` runs `.github/workflows/deploy.yml`, builds with Node 22 and publishes `dist/` through GitHub Pages. Vite's `base: './'` keeps assets working under `/keystra/`.
-- **Vercel** — framework preset **Vite**, build command `npm run build`, output directory `dist`. Because routing is hash-based, no rewrites are needed.
+- **Vercel** — the `keystra-typing` project uses framework preset **Vite** (`npm run build` → `dist`) and is connected to this GitHub repository, so every push to `main` also ships production to https://keystra-typing.vercel.app. Because routing is hash-based, no rewrites are needed.
 
 ### Privacy
 
