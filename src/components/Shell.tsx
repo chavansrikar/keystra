@@ -48,11 +48,13 @@ interface ShellProps {
 }
 
 export function Shell({ route, children }: ShellProps) {
-  const { state } = useApp();
+  const { state, user } = useApp();
   const active = activeNav(route);
   const immersive = route.name === 'lesson' || route.name === 'test' || route.name === 'game';
   const streak = streakDays(state);
-  const initial = (state.profile.name.trim().charAt(0) || 'K').toUpperCase();
+  const displayName = user?.name || state.profile.name.trim() || user?.email || 'K';
+  const initial = (displayName.trim().charAt(0) || 'K').toUpperCase();
+  const accountActive = route.name === 'account' || route.name === 'admin';
 
   useEffect(() => {
     document.body.classList.toggle('is-immersive', immersive);
@@ -91,7 +93,14 @@ export function Shell({ route, children }: ShellProps) {
               <span className="streak-chip__label">day streak</span>
             </span>
             <ThemeToggle />
-            <a href="#/setup" className="avatar" aria-label="Profile and settings">
+            <a
+              href="#/account"
+              className={`avatar${accountActive ? ' is-active' : ''}`}
+              aria-label="Account and settings"
+              aria-current={accountActive ? 'page' : undefined}
+              title={user ? `Account — ${user.email}` : 'Account and settings'}
+              data-testid="account-link"
+            >
               {initial}
             </a>
           </div>
@@ -105,7 +114,7 @@ export function Shell({ route, children }: ShellProps) {
       <footer className="site-footer">
         <div className="site-footer__inner">
           <span>Keystra — a calmer way to learn your keyboard.</span>
-          <span className="site-footer__meta">Local-first · No account needed · Works with USB OTG keyboards</span>
+          <span className="site-footer__meta">Local-first · Optional private cloud sync · Works with USB OTG keyboards</span>
         </div>
       </footer>
 

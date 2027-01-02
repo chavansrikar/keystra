@@ -5,8 +5,10 @@ import { computeMetrics } from '../../lib/metrics';
 import { soundError, soundLifeLost, soundPop, soundSuccess } from '../../lib/sound';
 import { scrollToTop } from '../../lib/typing';
 import { useTypingInput } from '../../lib/useTypingInput';
+import { useIntroStartKey } from '../../lib/useIntroStartKey';
 import { useApp } from '../../state';
 import { Icon } from '../../components/Icon';
+import { StartHint } from '../../components/StartHint';
 import { ThemeToggle } from '../../components/Shell';
 
 type Phase = 'intro' | 'running' | 'paused' | 'result';
@@ -337,6 +339,11 @@ export function KeyPop() {
     onEscape: pauseGame,
   });
 
+  useIntroStartKey({
+    active: phase === 'intro',
+    onStart: () => startGame(),
+  });
+
   useEffect(() => {
     if (phase !== 'running') return;
     let raf = 0;
@@ -506,6 +513,7 @@ export function KeyPop() {
                 </button>
                 <span className="lesson-intro__meta">45 seconds + golden time · 3 lives · score target {meta.targetScore}</span>
               </div>
+              <StartHint />
               <p className="lesson-intro__stop-note">
                 <Icon name="gamepad" size={15} />
                 Physical or USB keyboard? Just press the matching letter. Phone keyboard? Tap the board once. Press Esc to pause.

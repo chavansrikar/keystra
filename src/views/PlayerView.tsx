@@ -12,11 +12,13 @@ import { FINGER_LEGEND, getCharHint, scrollToTop } from '../lib/typing';
 import type { FingerId } from '../lib/typing';
 import { computeMetrics, liveMetrics } from '../lib/metrics';
 import { useTypingInput } from '../lib/useTypingInput';
+import { useIntroStartKey } from '../lib/useIntroStartKey';
 import { soundError, soundKey, soundSuccess, soundTick } from '../lib/sound';
 import { isLessonComplete } from '../lib/stats';
 import { useApp } from '../state';
 import { Icon } from '../components/Icon';
 import { Stars } from '../components/Stars';
+import { StartHint } from '../components/StartHint';
 import { ThemeToggle } from '../components/Shell';
 import { TypingPrompt } from '../components/TypingPrompt';
 import { VirtualKeyboard } from '../components/VirtualKeyboard';
@@ -255,10 +257,13 @@ function LessonPlayer({ lesson }: { lesson: Lesson }) {
     }
   }
 
-  function startLesson() {
+  function startLesson(initialChar?: string) {
     resetEngine();
     applyPhase('running');
     scrollToTop();
+    // When the learner starts by typing the first expected key, count it as the
+    // first keystroke instead of discarding it.
+    if (initialChar) handleChar(initialChar);
   }
 
   function retryLesson() {
@@ -335,6 +340,13 @@ function LessonPlayer({ lesson }: { lesson: Lesson }) {
   const expectedChar = stepText[Math.min(charIndex, Math.max(0, stepText.length - 1))] ?? ' ';
   const hint = getCharHint(expectedChar);
   const previewHint = useMemo(() => getCharHint(Array.from(lesson.steps[0] ?? ' ')[0] ?? ' '), [lesson.id, lesson.steps]);
+  const firstChar = useMemo(() => Array.from(lesson.steps[0] ?? '')[0] ?? null, [lesson.id, lesson.steps]);
+
+  useIntroStartKey({
+    active: phase === 'intro',
+    firstChar,
+    onStart: startLesson,
+  });
   const charsBefore = lesson.steps.slice(0, safeStepIndex).reduce((sum, line) => sum + line.length, 0);
   const progressPct = Math.min(100, Math.round(((charsBefore + Math.min(charIndex, stepText.length)) / Math.max(1, lesson.chars)) * 100));
   const targetFinger = fingerGroup(hint.finger);
@@ -413,7 +425,7 @@ function LessonPlayer({ lesson }: { lesson: Lesson }) {
               </div>
 
               <div className="lesson-intro__actions">
-                <button type="button" className="btn btn--primary btn--lg" onClick={startLesson} data-testid="start-lesson">
+                <button type="button" className="btn btn--primary btn--lg" onClick={() => startLesson()} data-testid="start-lesson">
                   <Icon name="play" size={18} />
                   Start lesson
                 </button>
@@ -421,6 +433,7 @@ function LessonPlayer({ lesson }: { lesson: Lesson }) {
                   {lesson.steps.length} lines · {lesson.chars} characters · about {Math.max(1, lesson.minutes)} min
                 </span>
               </div>
+              <StartHint />
               <p className="lesson-intro__stop-note">
                 <Icon name="info" size={15} />
                 {state.settings.stopOnMistakes
@@ -697,7 +710,7 @@ function LessonPlayer({ lesson }: { lesson: Lesson }) {
                 <Icon name="play" size={17} />
                 Resume lesson
               </button>
-              <button type="button" className="btn btn--ghost" onClick={startLesson}>
+              <button type="button" className="btn btn--ghost" onClick={() => startLesson()}>
                 <Icon name="refresh" size={16} />
                 Restart lesson
               </button>

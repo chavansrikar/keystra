@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from 'react';
 import type {
   AppState,
+  AuthStatus,
   CourseId,
   GameId,
   GameResultSummary,
@@ -13,11 +14,24 @@ import type {
   Profile,
   SessionEntry,
   Settings,
+  SyncStatus,
   TestCategory,
   TestResultSummary,
 } from './types';
 import { COURSE_BY_ID } from './data/catalog';
 import { loadState, saveState, defaultState } from './lib/storage';
+import {
+  ApiError,
+  apiAvailable,
+  apiClearProgress,
+  apiLogin,
+  apiLogout,
+  apiMe,
+  apiPutProgress,
+  apiRegister,
+} from './lib/api';
+import type { ApiUser, CloudProgress } from './lib/api';
+import { adoptCloudProgress, cloudSnapshot, hasMeaningfulProgress } from './lib/cloud';
 import { dateKey, personalBest } from './lib/stats';
 import {
   GAME_PERSONAL_BEST_BONUS,
@@ -88,7 +102,16 @@ export interface AppContextValue {
   completeLesson: (input: CompleteLessonInput) => LessonResultSummary;
   completeTest: (input: CompleteTestInput) => TestResultSummary;
   completeGame: (input: CompleteGameInput) => GameResultSummary;
-  resetAll: () => void;
+  resetAll: () => Promise<void>;
+  authStatus: AuthStatus;
+  user: ApiUser | null;
+  syncStatus: SyncStatus;
+  lastSyncedAt: number | null;
+  syncError: string | null;
+  signIn: (email: string, password: string) => Promise<void>;
+  signUp: (input: { name?: string; email: string; password: string }) => Promise<void>;
+  signOut: () => Promise<void>;
+  syncNow: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -97,10 +120,87 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AppState>(() => loadState());
   const stateRef = useRef(state);
 
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
+  const authStatusRef = useRef<AuthStatus>('checking');
+  const [user, setUser] = useState<ApiUser | null>(null);
+  const userRef = useRef<ApiUser | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const generationRef = useRef(0);
+  const pushSeqRef = useRef(0);
+  const lastSyncedKeyRef = useRef<string | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
+
   const commit = useCallback((next: AppState) => {
     stateRef.current = next;
     setState(next);
   }, []);
+
+  const setSession = useCallback((status: AuthStatus, nextUser: ApiUser | null) => {
+    authStatusRef.current = status;
+    setAuthStatus(status);
+    userRef.current = nextUser;
+    setUser(nextUser);
+  }, []);
+
+  const clearSyncTimer = useCallback(() => {
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+  }, []);
+
+  /**
+   * Push the current learning record to the server. The server merges it with
+   * whatever is stored (idempotently) and returns the merged document, which is
+   * adopted locally only if nothing changed while the request was in flight.
+   */
+  const pushProgress = useCallback(
+    async (options: { force?: boolean; onboarded?: boolean } = {}): Promise<boolean> => {
+      if (authStatusRef.current !== 'authenticated' || !userRef.current) return false;
+      const snapshot = cloudSnapshot(stateRef.current);
+      const snapshotKey = JSON.stringify(snapshot);
+      if (!options.force && snapshotKey === lastSyncedKeyRef.current) {
+        setSyncStatus('synced');
+        setSyncError(null);
+        return true;
+      }
+      const gen = generationRef.current;
+      pushSeqRef.current += 1;
+      const seq = pushSeqRef.current;
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        const { progress } = await apiPutProgress(snapshot);
+        if (gen !== generationRef.current || seq !== pushSeqRef.current || authStatusRef.current !== 'authenticated') {
+          return false;
+        }
+        const currentKey = JSON.stringify(cloudSnapshot(stateRef.current));
+        if (currentKey === snapshotKey) {
+          const adopted = adoptCloudProgress(progress, userRef.current as ApiUser, stateRef.current, {
+            onboarded: options.onboarded,
+          });
+          lastSyncedKeyRef.current = JSON.stringify(cloudSnapshot(adopted));
+          commit(adopted);
+        } else {
+          // Local progress kept moving during the request; the next debounce pushes it.
+          lastSyncedKeyRef.current = snapshotKey;
+        }
+        setSyncStatus('synced');
+        setLastSyncedAt(Date.now());
+        setSyncError(null);
+        return true;
+      } catch (error) {
+        if (gen !== generationRef.current || seq !== pushSeqRef.current) return false;
+        const message = error instanceof ApiError ? error.message : 'Could not sync your progress right now.';
+        setSyncStatus('error');
+        setSyncError(message);
+        return false;
+      }
+    },
+    [commit],
+  );
 
   // Persist every change locally. The app is intentionally local-first.
   useEffect(() => {
@@ -326,9 +426,147 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [commit],
   );
 
-  const resetAll = useCallback(() => {
-    commit(defaultState());
-  }, [commit]);
+  const finishAuth = useCallback(
+    async (account: ApiUser, remoteProgress: CloudProgress) => {
+      generationRef.current += 1;
+      pushSeqRef.current += 1;
+      clearSyncTimer();
+      lastSyncedKeyRef.current = null;
+      setSyncStatus('idle');
+      setSyncError(null);
+      setLastSyncedAt(null);
+      setSession('authenticated', account);
+      const local = stateRef.current;
+      if (hasMeaningfulProgress(local)) {
+        await pushProgress({ force: true, onboarded: true });
+      } else {
+        const adopted = adoptCloudProgress(remoteProgress, account, local, { onboarded: true });
+        lastSyncedKeyRef.current = JSON.stringify(cloudSnapshot(adopted));
+        commit(adopted);
+        setSyncStatus('synced');
+        setLastSyncedAt(Date.now());
+      }
+    },
+    [clearSyncTimer, commit, pushProgress, setSession],
+  );
+
+  // Boot: detect whether accounts/sync exist on this host and restore the session.
+  useEffect(() => {
+    let cancelled = false;
+    const bootGen = generationRef.current;
+    async function boot() {
+      if (!apiAvailable()) {
+        setSession('unavailable', null);
+        return;
+      }
+      try {
+        const me = await apiMe();
+        if (cancelled || bootGen !== generationRef.current) return;
+        if (!me.authenticated) {
+          setSession('anonymous', null);
+          return;
+        }
+        const local = stateRef.current;
+        if (hasMeaningfulProgress(local)) {
+          setSession('authenticated', me.user);
+          await pushProgress({ force: true });
+        } else {
+          const adopted = adoptCloudProgress(me.progress, me.user, local, {});
+          lastSyncedKeyRef.current = JSON.stringify(cloudSnapshot(adopted));
+          commit(adopted);
+          setSession('authenticated', me.user);
+          setSyncStatus('synced');
+          setLastSyncedAt(Date.now());
+          setSyncError(null);
+        }
+      } catch {
+        if (cancelled || bootGen !== generationRef.current) return;
+        setSession('unavailable', null);
+      }
+    }
+    void boot();
+    return () => {
+      cancelled = true;
+    };
+  }, [commit, pushProgress, setSession]);
+
+  // Debounced auto-sync whenever local learning progress changes while signed in.
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !user) return undefined;
+    const key = JSON.stringify(cloudSnapshot(state));
+    if (key === lastSyncedKeyRef.current) return undefined;
+    clearSyncTimer();
+    syncTimerRef.current = window.setTimeout(() => {
+      syncTimerRef.current = null;
+      void pushProgress();
+    }, 700);
+    return clearSyncTimer;
+  }, [state, authStatus, user, pushProgress, clearSyncTimer]);
+
+  useEffect(() => () => clearSyncTimer(), [clearSyncTimer]);
+
+  const signIn = useCallback(
+    async (email: string, password: string) => {
+      const result = await apiLogin({ email: email.trim(), password });
+      await finishAuth(result.user, result.progress);
+    },
+    [finishAuth],
+  );
+
+  const signUp = useCallback(
+    async (input: { name?: string; email: string; password: string }) => {
+      const result = await apiRegister({
+        name: input.name?.trim() || undefined,
+        email: input.email.trim(),
+        password: input.password,
+      });
+      await finishAuth(result.user, result.progress);
+    },
+    [finishAuth],
+  );
+
+  const signOut = useCallback(async () => {
+    await apiLogout();
+    generationRef.current += 1;
+    pushSeqRef.current += 1;
+    clearSyncTimer();
+    lastSyncedKeyRef.current = null;
+    setSession('anonymous', null);
+    setSyncStatus('idle');
+    setSyncError(null);
+    setLastSyncedAt(null);
+    const local = stateRef.current;
+    const fresh = defaultState();
+    fresh.settings = { ...local.settings };
+    fresh.profile = { ...fresh.profile, activeCourse: local.profile.activeCourse, onboarded: true };
+    commit(fresh);
+  }, [clearSyncTimer, commit, setSession]);
+
+  const syncNow = useCallback(async () => {
+    if (authStatusRef.current !== 'authenticated' || !userRef.current) {
+      throw new ApiError('Sign in to sync your progress.', 401, 'unauthorized');
+    }
+    await pushProgress({ force: true });
+  }, [pushProgress]);
+
+  const resetAll = useCallback(async () => {
+    if (authStatusRef.current === 'authenticated' && userRef.current) {
+      await apiClearProgress();
+    }
+    generationRef.current += 1;
+    pushSeqRef.current += 1;
+    clearSyncTimer();
+    const fresh = defaultState();
+    commit(fresh);
+    if (authStatusRef.current === 'authenticated' && userRef.current) {
+      lastSyncedKeyRef.current = JSON.stringify(cloudSnapshot(fresh));
+      setSyncStatus('synced');
+      setSyncError(null);
+      setLastSyncedAt(Date.now());
+    } else {
+      lastSyncedKeyRef.current = null;
+    }
+  }, [clearSyncTimer, commit]);
 
   const value = useMemo<AppContextValue>(
     () => ({
@@ -341,8 +579,36 @@ export function AppProvider({ children }: { children: ReactNode }) {
       completeTest,
       completeGame,
       resetAll,
+      authStatus,
+      user,
+      syncStatus,
+      lastSyncedAt,
+      syncError,
+      signIn,
+      signUp,
+      signOut,
+      syncNow,
     }),
-    [state, updateSettings, updateProfile, completeOnboarding, setActiveCourse, completeLesson, completeTest, completeGame, resetAll],
+    [
+      state,
+      updateSettings,
+      updateProfile,
+      completeOnboarding,
+      setActiveCourse,
+      completeLesson,
+      completeTest,
+      completeGame,
+      resetAll,
+      authStatus,
+      user,
+      syncStatus,
+      lastSyncedAt,
+      syncError,
+      signIn,
+      signUp,
+      signOut,
+      syncNow,
+    ],
   );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

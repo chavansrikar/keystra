@@ -34,6 +34,10 @@ export function parseHash(rawHash: string): Route {
       return { name: 'progress' };
     case 'setup':
       return { name: 'setup' };
+    case 'account':
+      return { name: 'account' };
+    case 'admin':
+      return { name: 'admin' };
     default:
       return { name: 'notfound' };
   }
@@ -57,6 +61,10 @@ export function routeToHash(route: Route): string {
       return '#/progress';
     case 'setup':
       return '#/setup';
+    case 'account':
+      return '#/account';
+    case 'admin':
+      return '#/admin';
     default:
       return '#/lessons';
   }

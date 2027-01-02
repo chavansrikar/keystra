@@ -19,7 +19,7 @@ const OTG_STEPS = [
   },
   {
     title: 'Open a lesson and start typing',
-    text: 'Keystra listens for physical key presses directly. Tap Start and type — your phone’s soft keyboard stays out of the way.',
+    text: 'Keystra listens for physical key presses directly. Press Enter or just start typing to begin — your phone’s soft keyboard stays out of the way.',
   },
   {
     title: 'Prefer the on-screen keyboard?',
@@ -31,7 +31,7 @@ const OTG_TIPS = [
   'A low-power keyboard with a simple OTG adapter is usually all you need — no app or driver required.',
   'If a keyboard does not respond, unplug it, restart the phone with the adapter connected, then open Keystra again.',
   'Lightning iPhones need Apple’s Camera Adapter; keyboards that draw a lot of power may need a powered USB hub.',
-  'Key Pop and Word Rain work with USB keyboards too — no tapping the screen at all.',
+  'Press Enter or start typing on any lesson, test or game intro to begin — no mouse or tap needed. Key Pop and Word Rain work with USB keyboards too.',
 ];
 
 interface KeyReading {
@@ -86,10 +86,12 @@ function keyLabel(key: string, fallback: string): string {
 }
 
 export function SetupView() {
-  const { state, updateProfile, updateSettings, setActiveCourse, resetAll } = useApp();
+  const { state, updateProfile, updateSettings, setActiveCourse, resetAll, user } = useApp();
   const [name, setName] = useState(state.profile.name);
   const [saved, setSaved] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState('');
 
   const [keyInfo, setKeyInfo] = useState<KeyReading | null>(null);
   const [pressed, setPressed] = useState<Set<string>>(() => new Set());
@@ -179,6 +181,20 @@ export function SetupView() {
     setSaved(true);
   };
 
+  const confirmReset = async () => {
+    if (resetting) return;
+    setResetting(true);
+    setResetError('');
+    try {
+      await resetAll();
+      setConfirming(false);
+    } catch (err) {
+      setResetError(err instanceof Error ? err.message : 'Could not reset right now. Please try again.');
+    } finally {
+      setResetting(false);
+    }
+  };
+
   return (
     <div className="setup-page page">
       <header className="page-heading">
@@ -186,7 +202,7 @@ export function SetupView() {
         <h1>Make Keystra feel like yours.</h1>
         <p className="page-heading__sub">
           Test your keyboard, follow the USB OTG guide, and tune how practice works. Everything is stored privately on this
-          device — no account, no cloud.
+          device — no account needed, with optional private cloud sync when you sign in.
         </p>
       </header>
 
@@ -506,28 +522,60 @@ export function SetupView() {
               </div>
               <span className="lock-pill">
                 <Icon name="lock" size={13} />
-                On this device
+                {user ? 'Local + cloud' : 'On this device'}
               </span>
             </div>
             <p className="danger-card__copy">
-              Keystra keeps your lessons, test results, XP and settings in this browser’s local storage. Nothing is uploaded and
-              there is no account to manage. Clearing browser data removes it too.
+              Keystra keeps your lessons, test results, XP and settings in this browser’s local storage. Practice works without an
+              account; sign in from Account to add private cloud sync across devices. Clearing browser data removes local progress,
+              and resetting clears both copies while you’re signed in.
             </p>
+            <div className="privacy-sync-row">
+              <Icon name="lock" size={15} />
+              <span>{user ? `Signed in as ${user.email}. New sessions sync privately.` : 'Want private sync across devices?'}</span>
+              <a href="#/account" className="text-btn" data-testid="setup-account-link">
+                {user ? 'Manage account' : 'Set up sync'}
+              </a>
+            </div>
             {confirming ? (
               <div className="confirm-box" role="alertdialog" aria-labelledby="confirm-title">
-                <strong id="confirm-title">Reset everything?</strong>
-                <p>This permanently clears all lessons, scores, XP, badges and settings, and restarts the welcome tour.</p>
+                <strong id="confirm-title">{user ? 'Reset local and cloud history?' : 'Reset everything?'}</strong>
+                <p>
+                  {user
+                    ? 'This permanently clears all lessons, scores, XP, badges and settings on this device, deletes your synced cloud history, and restarts the welcome tour.'
+                    : 'This permanently clears all lessons, scores, XP, badges and settings, and restarts the welcome tour.'}
+                </p>
+                {resetError && (
+                  <p className="form-error" role="alert" data-testid="reset-error">
+                    <Icon name="alert" size={16} />
+                    <span>{resetError}</span>
+                  </p>
+                )}
                 <div className="confirm-box__actions">
-                  <button type="button" className="btn btn--danger" onClick={() => { resetAll(); setConfirming(false); }} data-testid="confirm-reset">
-                    Yes, reset everything
+                  <button
+                    type="button"
+                    className="btn btn--danger"
+                    onClick={confirmReset}
+                    disabled={resetting}
+                    data-testid="confirm-reset"
+                  >
+                    {resetting ? 'Resetting…' : 'Yes, reset everything'}
                   </button>
-                  <button type="button" className="btn btn--ghost btn--sm" onClick={() => setConfirming(false)}>
+                  <button type="button" className="btn btn--ghost btn--sm" onClick={() => setConfirming(false)} disabled={resetting}>
                     Cancel
                   </button>
                 </div>
               </div>
             ) : (
-              <button type="button" className="btn btn--danger-ghost" onClick={() => setConfirming(true)} data-testid="open-reset">
+              <button
+                type="button"
+                className="btn btn--danger-ghost"
+                onClick={() => {
+                  setResetError('');
+                  setConfirming(true);
+                }}
+                data-testid="open-reset"
+              >
                 <Icon name="reset" size={16} />
                 Reset all progress
               </button>

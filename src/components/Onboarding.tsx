@@ -3,6 +3,7 @@ import type { KeyboardEvent } from 'react';
 import type { CourseId } from '../types';
 import { COURSES } from '../data/catalog';
 import { useApp } from '../state';
+import { navigate } from '../lib/router';
 import { Icon } from './Icon';
 import { LogoMark } from './Logo';
 
@@ -55,6 +56,11 @@ export function Onboarding() {
     completeOnboarding({ name, activeCourse: courseId, dailyGoalMin: goalMin });
   };
 
+  const goToAccount = () => {
+    finish();
+    navigate('/account');
+  };
+
   const handleTesterKey = (event: KeyboardEvent<HTMLDivElement>) => {
     // Never trap Tab navigation; modifiers are still reported below.
     if (event.key === 'Tab') return;
@@ -95,7 +101,7 @@ export function Onboarding() {
             </li>
             <li>
               <span className="onboarding__point-icon"><Icon name="chart" size={16} /></span>
-              <span><strong>Progress that stays</strong> — saved privately on this device</span>
+              <span><strong>Progress that stays</strong> — saved privately on this device, with optional cloud sync</span>
             </li>
           </ul>
           <div className="onboarding__keyrow" aria-hidden="true">
@@ -125,8 +131,8 @@ export function Onboarding() {
                 <p className="eyebrow">Welcome to Keystra</p>
                 <h1 id="onboarding-title">Let’s make typing feel effortless.</h1>
                 <p className="onboarding__copy">
-                  Two quick choices and we’ll shape the studio around you. Everything is stored on this device — no account,
-                  no email, no fuss.
+                  Two quick choices and we’ll shape the studio around you. Everything works on this device — no account needed
+                  to start, and you can add private sync whenever you like.
                 </p>
 
                 <label className="field" htmlFor="onboarding-name">
@@ -225,7 +231,7 @@ export function Onboarding() {
                     <span className="mini-info__icon mini-info__icon--lime"><Icon name="usb" size={19} /></span>
                     <div>
                       <strong>USB OTG or desktop</strong>
-                      <p>Plug in, tap Start and type. The soft keyboard stays out of your way.</p>
+                      <p>Plug in, then press Enter or just start typing. The soft keyboard stays out of your way.</p>
                     </div>
                   </div>
                   <div className="mini-info">
@@ -274,7 +280,17 @@ export function Onboarding() {
                 Back
               </button>
             ) : (
-              <span className="onboarding__footer-note">Free · Private · No sign-up</span>
+              <div className="onboarding__footer-start">
+                <span className="onboarding__footer-note">Free · Private · No sign-up required</span>
+                <button
+                  type="button"
+                  className="text-btn onboarding__account-link"
+                  onClick={goToAccount}
+                  data-testid="onboarding-have-account"
+                >
+                  I have an account
+                </button>
+              </div>
             )}
             {step < 2 ? (
               <button type="button" className="btn btn--primary" onClick={() => setStep((s) => s + 1)}>

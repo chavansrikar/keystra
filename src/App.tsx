@@ -13,6 +13,8 @@ import { GamesView } from './views/GamesView';
 import { GamePlayerView } from './views/GamePlayerView';
 import { ProgressView } from './views/ProgressView';
 import { SetupView } from './views/SetupView';
+import { AccountView } from './views/AccountView';
+import { AdminView } from './views/AdminView';
 import { NotFoundView } from './views/NotFoundView';
 
 function routeKey(route: ReturnType<typeof useHashRoute>): string {
@@ -62,6 +64,12 @@ function RoutedApp() {
       break;
     case 'setup':
       view = <SetupView />;
+      break;
+    case 'account':
+      view = <AccountView />;
+      break;
+    case 'admin':
+      view = <AdminView />;
       break;
     default:
       view = <NotFoundView />;

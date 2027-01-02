@@ -13,10 +13,12 @@ import {
 import type { TestStream } from '../lib/typing';
 import { computeMetrics, liveMetrics } from '../lib/metrics';
 import { useTypingInput } from '../lib/useTypingInput';
+import { useIntroStartKey } from '../lib/useIntroStartKey';
 import { soundError, soundKey, soundSuccess } from '../lib/sound';
 import { personalBest } from '../lib/stats';
 import { useApp } from '../state';
 import { Icon } from '../components/Icon';
+import { StartHint } from '../components/StartHint';
 import { ThemeToggle } from '../components/Shell';
 import { TypingPrompt } from '../components/TypingPrompt';
 import { VirtualKeyboard } from '../components/VirtualKeyboard';
@@ -227,7 +229,15 @@ function TestPlayer({ durationSec, category }: { durationSec: number; category: 
     if (wasInputFocused.current) window.requestAnimationFrame(() => focusInput());
   }
 
-  function startTest() {
+  // The intro previews the first character of the pre-generated stream, so
+  // starting from the intro keeps that stream and can consume a matching first key.
+  function startTest(initialChar?: string) {
+    applyPhase('running');
+    scrollToTop();
+    if (initialChar) handleChar(initialChar);
+  }
+
+  function restartTest() {
     resetTest();
     applyPhase('running');
     scrollToTop();
@@ -315,6 +325,13 @@ function TestPlayer({ durationSec, category }: { durationSec: number; category: 
   const started = countersRef.current.startedAt !== null;
   const nextChar = text[Math.min(index, text.length - 1)] ?? ' ';
   const nextHint = getCharHint(nextChar);
+  const firstChar = text.length > 0 ? text[0] : null;
+
+  useIntroStartKey({
+    active: phase === 'intro',
+    firstChar,
+    onStart: startTest,
+  });
 
   return (
     <div className={`player test-player player--${phase}`}>
@@ -358,7 +375,7 @@ function TestPlayer({ durationSec, category }: { durationSec: number; category: 
                   <Icon name="bolt" size={14} />
                   Speed test
                 </span>
-                <span className="lesson-intro__unit">No sign-up · auto-saved to this device</span>
+                <span className="lesson-intro__unit">Optional private sync · auto-saved on this device</span>
               </div>
               <h1>{meta.title}, {durationLabel(durationSec)}.</h1>
               <p className="lesson-intro__blurb">{meta.description}</p>
@@ -400,12 +417,13 @@ function TestPlayer({ durationSec, category }: { durationSec: number; category: 
               </div>
 
               <div className="lesson-intro__actions">
-                <button type="button" className="btn btn--primary btn--lg" onClick={startTest} data-testid="start-test">
+                <button type="button" className="btn btn--primary btn--lg" onClick={() => startTest()} data-testid="start-test">
                   <Icon name="play" size={18} />
                   Start test
                 </button>
                 <span className="lesson-intro__meta">The timer starts on your first key press.</span>
               </div>
+              <StartHint />
               <p className="lesson-intro__stop-note">
                 <Icon name="info" size={15} />
                 Mistakes are counted in accuracy but never stop the timer. Keep moving until the clock runs out.
@@ -606,7 +624,7 @@ function TestPlayer({ durationSec, category }: { durationSec: number; category: 
                 <Icon name="play" size={17} />
                 Resume test
               </button>
-              <button type="button" className="btn btn--ghost" onClick={startTest}>
+              <button type="button" className="btn btn--ghost" onClick={restartTest}>
                 <Icon name="refresh" size={16} />
                 Restart test
               </button>

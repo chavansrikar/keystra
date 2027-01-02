@@ -1,16 +1,19 @@
 import { chromium } from 'playwright';
-import { preview } from 'vite';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { startServer } from '../server/local-server.js';
 
 /**
  * Keystra end-to-end QA.
  *
- * Runs against the production build (`npm run build` first) served by `vite preview`.
- * Uses a real Chromium browser, real key events (window keydown for hardware keyboards,
- * focused hidden input + insertText for phone keyboards) and real timers, so the timer,
- * pause/resume and arcade game loops are exercised exactly as a learner would use them.
+ * Runs against the production build (`npm run build` first) served by the real
+ * local server (`server/local-server.js`): static dist + API handlers on a
+ * private temp filesystem store. Uses a real Chromium browser, real key events
+ * (window keydown for hardware keyboards, focused hidden input + insertText for
+ * phone keyboards) and real timers, so the timer, pause/resume, auth/sync and
+ * arcade game loops are exercised exactly as a learner would use them.
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHOT_DIR = process.env.QA_SHOT_DIR || '/tmp/opencode/shots/keystra';
@@ -44,6 +47,47 @@ async function go(page, hash, waitFor) {
     window.location.hash = h;
   }, hash);
   if (waitFor) await page.waitForSelector(waitFor, { timeout: 8000 });
+}
+
+async function waitForText(page, selector, needle, timeout = 8000) {
+  await page.waitForFunction(
+    ({ sel, text }) => {
+      const el = document.querySelector(sel);
+      return Boolean(el && (el.textContent || '').includes(text));
+    },
+    { sel: selector, text: needle },
+    { timeout },
+  );
+}
+
+/** Reads the authenticated cloud progress document via the browser's session cookie. */
+async function readCloudProgress(page) {
+  return page.evaluate(async () => {
+    const response = await fetch('/api/progress', { cache: 'no-store' });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data?.progress ?? null;
+  });
+}
+
+async function readMe(page) {
+  return page.evaluate(async () => {
+    const response = await fetch('/api/auth/me', { cache: 'no-store' });
+    if (!response.ok) return null;
+    return response.json();
+  });
+}
+
+/** Polls the server until the cloud progress document matches (or the timeout lapses). */
+async function waitForCloud(page, predicate, timeout = 8000) {
+  const started = Date.now();
+  let last = null;
+  while (Date.now() - started < timeout) {
+    last = await readCloudProgress(page);
+    if (last && predicate(last)) return last;
+    await sleep(120);
+  }
+  return last;
 }
 
 function readPrompt(page, cardSelector) {
@@ -129,16 +173,28 @@ async function main() {
     process.env.PLAYWRIGHT_CHROMIUM ||
     ['/home/srikar/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome'].find((candidate) => fs.existsSync(candidate));
 
-  const server = await preview({
-    root: ROOT,
-    logLevel: 'silent',
-    preview: { port: 4173, strictPort: true, host: '127.0.0.1' },
+  // Private temp data dir + filesystem store so QA never touches Blob or the
+  // repo's .data directory, and admin role is deterministic for this run.
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keystra-qa-data-'));
+  process.env.KEYSTRA_STORE = 'fs';
+  process.env.KEYSTRA_DATA_DIR = dataDir;
+  process.env.ADMIN_EMAILS = 'admin@keystra.test';
+  const server = await startServer({
+    port: 4173,
+    host: '127.0.0.1',
+    rootDir: ROOT,
+    distDir: path.join(ROOT, 'dist'),
+    dataDir,
   });
-  const BASE = `http://127.0.0.1:4173/`;
+  const BASE = server.url.endsWith('/') ? server.url : `${server.url}/`;
   const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
   const errors = [];
   let context;
   let page;
+  let keyContext;
+  let secondContext;
+  let pagesContext;
+  let tt1FirstLine = '';
 
   try {
     context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
@@ -231,6 +287,10 @@ async function main() {
     check('Lesson intro shows the lesson title', (await textOf(page, '.lesson-intro h1')) === 'J, F & Space');
     check('Lesson intro previews the first key on a mini keyboard', (await count(page, '.intro-preview [data-testid="virtual-keyboard"]')) === 1);
     check('Lesson intro explains strict mistake behaviour', (await textOf(page, '.lesson-intro__stop-note')).includes('Mistakes pause the cursor'));
+    check(
+      'Lesson intro shows the keyboard-first start hint',
+      (await textOf(page, '[data-testid="start-hint"]')).includes('Enter') && (await textOf(page, '[data-testid="start-hint"]')).includes('typing'),
+    );
     await page.screenshot({ path: shot('04-lesson-intro-desktop.png'), fullPage: true });
 
     await page.locator('[data-testid="start-lesson"]').click();
@@ -240,6 +300,7 @@ async function main() {
     check('Running lesson highlights the next key', (await count(page, '.vk__key.is-target')) >= 1);
 
     const step1 = await readPrompt(page, '[data-testid="prompt-card"]');
+    tt1FirstLine = step1.text;
     check('Step 1 prompt renders characters', Boolean(step1 && step1.text.length > 10 && step1.index === 0), JSON.stringify(step1));
     const wrongKey = step1.text[0] === 'x' ? 'q' : 'x';
     const t0 = Date.now();
@@ -464,6 +525,7 @@ async function main() {
     check('Test intro names category and length', (await textOf(page, '.test-intro h1')).includes('Numbers & symbols, 30 sec'), await textOf(page, '.test-intro h1'));
     check('Test intro shows the sample text', (await textOf(page, '.test-sample p')).length > 10);
     check('Test intro shows the category best card', (await count(page, '.test-best')) === 1);
+    check('Test intro shows the keyboard-first start hint', await page.locator('[data-testid="start-hint"]').isVisible());
     await page.screenshot({ path: shot('11-test-intro-desktop.png'), fullPage: true });
 
     await page.locator('[data-testid="start-test"]').click();
@@ -529,6 +591,7 @@ async function main() {
     await page.waitForSelector('[data-testid="start-game"]');
     check('Word Rain intro shows the rules', (await count(page, '.game-rules li')) === 4);
     check('Word Rain reports target and lives', (await textOf(page, '.lesson-intro__meta')).includes('3 lives') && (await textOf(page, '.lesson-intro__meta')).includes('300'));
+    check('Word Rain intro shows the keyboard-first start hint', await page.locator('[data-testid="start-hint"]').isVisible());
     await page.locator('[data-testid="start-game"]').click();
     await page.waitForSelector('[data-testid="game-board"]');
     await sleep(120);
@@ -598,6 +661,7 @@ async function main() {
     await page.waitForSelector('[data-testid="start-game"]');
     check('Word Rain links straight into Key Pop', (await textOf(page, '.game-intro h1')) === 'Key Pop');
     check('Key Pop intro shows four rules', (await count(page, '.game-rules li')) === 4);
+    check('Key Pop intro shows the keyboard-first start hint', await page.locator('[data-testid="start-hint"]').isVisible());
     await page.screenshot({ path: shot('17-key-pop-intro-desktop.png'), fullPage: true });
 
     // Deterministic randomness on this page only: every bubble becomes golden (0.05 < 0.14).
@@ -750,6 +814,8 @@ async function main() {
       ['/games', '.games-page'],
       ['/progress', '.progress-page'],
       ['/setup', '.setup-page'],
+      ['/account', '[data-testid="auth-signin"]'],
+      ['/admin', '[data-testid="admin-unauthenticated"]'],
       ['/lesson/tt-1', '[data-testid="start-lesson"]'],
       ['/test/60/everyday', '[data-testid="start-test"]'],
       ['/game/word-rain', '[data-testid="start-game"]'],
@@ -832,6 +898,8 @@ async function main() {
       ['/games', '.games-page', 'm390-games.png'],
       ['/progress', '.progress-page', 'm390-progress.png'],
       ['/setup', '.setup-page', 'm390-setup.png'],
+      ['/account', '[data-testid="auth-signin"]', 'm390-account.png'],
+      ['/admin', '[data-testid="admin-unauthenticated"]', 'm390-admin.png'],
       ['/lesson/tt-1', '[data-testid="start-lesson"]', 'm390-lesson-intro.png'],
       ['/test/60/everyday', '[data-testid="start-test"]', 'm390-test-intro.png'],
       ['/game/word-rain', '[data-testid="start-game"]', 'm390-word-rain-intro.png'],
@@ -960,14 +1028,695 @@ async function main() {
     check('Reset persists across reload', (await count(page, '.onboarding')) === 1);
 
     /* ------------------------------------------------------------------ */
+    /* 14. Keyboard-first start (lesson, test, arcade)                     */
+    /* ------------------------------------------------------------------ */
+    section('Keyboard-first start (no mouse)');
+    keyContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await keyContext.addInitScript((seed) => {
+      try {
+        if (!localStorage.getItem('keystra.v1')) localStorage.setItem('keystra.v1', seed);
+      } catch {
+        /* ignore */
+      }
+    }, JSON.stringify(ONBOARDING_SKIP));
+    const keyPage = await keyContext.newPage();
+    watch(keyPage, errors);
+
+    await keyPage.goto(`${BASE}#/lesson/tt-1`);
+    await keyPage.waitForSelector('[data-testid="start-lesson"]');
+    await keyPage.waitForSelector('[data-testid="start-hint"]');
+    const lessonHint = await textOf(keyPage, '[data-testid="start-hint"]');
+    check(
+      'Lesson intro shows the Enter/typing hint and keeps the Start button',
+      lessonHint.includes('Enter') && lessonHint.includes('typing') && (await count(keyPage, '[data-testid="start-lesson"]')) === 1,
+      lessonHint,
+    );
+    await keyPage.keyboard.press('Enter');
+    await keyPage.waitForSelector('[data-testid="typing-prompt"]');
+    await sleep(80);
+    let keyPrompt = await readPrompt(keyPage, '[data-testid="prompt-card"]');
+    check(
+      'Enter on the lesson intro starts the lesson without the mouse',
+      keyPrompt !== null && keyPrompt.index === 0 && keyPrompt.text === tt1FirstLine,
+      JSON.stringify(keyPrompt),
+    );
+    await keyPage.keyboard.press('Escape');
+    await keyPage.waitForSelector('.pause-overlay');
+    await keyPage.locator('.pause-overlay').getByRole('link', { name: /Back to lessons/ }).click();
+    await keyPage.waitForSelector('.lessons-page');
+    check('Escape still pauses a keyboard-started lesson', (await count(keyPage, '.lessons-page')) === 1);
+
+    await keyPage.goto(`${BASE}#/lesson/tt-1`);
+    await keyPage.waitForSelector('[data-testid="start-lesson"]');
+    const firstKey = Array.from(tt1FirstLine)[0];
+    await keyPage.keyboard.type(firstKey);
+    await keyPage.waitForSelector('[data-testid="typing-prompt"]');
+    await sleep(80);
+    keyPrompt = await readPrompt(keyPage, '[data-testid="prompt-card"]');
+    const keyErrors = await textOf(keyPage, '[data-testid="live-errors"]');
+    const keyAccuracy = await textOf(keyPage, '[data-testid="live-accuracy"]');
+    check(
+      'Typing the first expected key starts the lesson and counts it once',
+      keyPrompt !== null && keyPrompt.index === 1 && keyErrors === '0' && keyAccuracy.includes('100'),
+      JSON.stringify({ index: keyPrompt?.index, keyErrors, keyAccuracy }),
+    );
+
+    await keyPage.goto(`${BASE}#/test/60/everyday`);
+    await keyPage.waitForSelector('[data-testid="start-test"]');
+    await keyPage.waitForSelector('[data-testid="start-hint"]');
+    await keyPage.keyboard.press('Enter');
+    await keyPage.waitForSelector('[data-testid="test-prompt-card"]');
+    await sleep(80);
+    let testPrompt = await readPrompt(keyPage, '[data-testid="test-prompt-card"]');
+    let testClock = await textOf(keyPage, '[data-testid="test-time"]');
+    let testLabel = await textOf(keyPage, '.hud-progress__labels span');
+    check(
+      'Enter starts the timed test at 1:00, waiting for the first key',
+      testPrompt !== null && testPrompt.index === 0 && testClock === '1:00' && testLabel.includes('Waiting for your first key'),
+      JSON.stringify({ index: testPrompt?.index, testClock, testLabel }),
+    );
+
+    // Remount the test so the intro previews the regenerated stream's first key.
+    await keyPage.goto(`${BASE}#/tests`);
+    await keyPage.waitForSelector('.tests-page');
+    await keyPage.goto(`${BASE}#/test/60/everyday`);
+    await keyPage.waitForSelector('[data-testid="start-test"]');
+    await keyPage.waitForSelector('.test-intro .intro-preview__head strong');
+    const combo = await textOf(keyPage, '.test-intro .intro-preview__head strong');
+    const comboChar = combo.startsWith('Shift + ') ? combo.slice('Shift + '.length) : combo === 'Space' ? ' ' : combo;
+    check('Test intro previews the first key as a pressable hint', comboChar.length === 1, combo);
+    if (combo.startsWith('Shift + ')) await keyPage.keyboard.press(`Shift+${comboChar}`);
+    else if (comboChar === ' ') await keyPage.keyboard.press('Space');
+    else await keyPage.keyboard.type(comboChar);
+    await keyPage.waitForSelector('[data-testid="test-prompt-card"]');
+    await sleep(120);
+    testPrompt = await readPrompt(keyPage, '[data-testid="test-prompt-card"]');
+    const testErrors = await textOf(keyPage, '[data-testid="test-live-errors"]');
+    const testAccuracy = await textOf(keyPage, '[data-testid="test-live-accuracy"]');
+    const testLabel2 = await textOf(keyPage, '.hud-progress__labels span');
+    check(
+      'Typing the previewed key starts the test and counts as the first correct key',
+      testPrompt !== null &&
+        testPrompt.index === 1 &&
+        testErrors === '0' &&
+        testAccuracy.includes('100') &&
+        testLabel2.includes('Keep going'),
+      JSON.stringify({ index: testPrompt?.index, testErrors, testAccuracy, testLabel2 }),
+    );
+    await sleep(1250);
+    const testClock2 = await textOf(keyPage, '[data-testid="test-time"]');
+    check('Typing into the test starts the countdown', parseClock(testClock2) <= 59 && parseClock(testClock2) >= 55, testClock2);
+    await keyPage.goto(`${BASE}#/tests`);
+    await keyPage.waitForSelector('.tests-page');
+
+    await keyPage.goto(`${BASE}#/game/word-rain`);
+    await keyPage.waitForSelector('[data-testid="start-game"]');
+    check('Word Rain intro shows the keyboard-first hint', await keyPage.locator('[data-testid="start-hint"]').isVisible());
+    await keyPage.keyboard.press('Enter');
+    await keyPage.waitForSelector('[data-testid="game-board"]');
+    check('Enter starts Word Rain without the mouse', (await count(keyPage, '[data-testid="game-board"]')) === 1);
+
+    await keyPage.goto(`${BASE}#/game/key-pop`);
+    await keyPage.waitForSelector('[data-testid="start-game"]');
+    await keyPage.waitForSelector('[data-testid="start-hint"]');
+    await keyPage.keyboard.press('a');
+    await keyPage.waitForSelector('[data-testid="game-board"]');
+    const keyPopScore = await textOf(keyPage, '[data-testid="game-score"]');
+    check('A printable key starts Key Pop without consuming the key', keyPopScore === '0', keyPopScore);
+    await keyContext.close();
+    keyContext = undefined;
+
+    /* ------------------------------------------------------------------ */
+    /* 15. Accounts, private sync, admin console and signed-in reset       */
+    /* ------------------------------------------------------------------ */
+    section('Accounts, private sync, admin and signed-in reset');
+    const accountContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const accountPage = await accountContext.newPage();
+    watch(accountPage, errors);
+
+    await accountPage.goto(BASE);
+    await accountPage.waitForSelector('.onboarding');
+    check('Onboarding offers "I have an account" on step 1', await accountPage.locator('[data-testid="onboarding-have-account"]').isVisible());
+    await accountPage.locator('[data-testid="onboarding-have-account"]').click();
+    await accountPage.waitForSelector('[data-testid="auth-signin"]');
+    let accountState = await getState(accountPage);
+    check(
+      'Have-account finishes onboarding and opens the Account sign-in page',
+      (await accountPage.evaluate(() => window.location.hash)) === '#/account' && accountState?.profile?.onboarded === true && (await count(accountPage, '[data-testid="auth-signin"]')) === 1,
+      JSON.stringify({ hash: await accountPage.evaluate(() => window.location.hash), onboarded: accountState?.profile?.onboarded }),
+    );
+    check('Account page explains local-first use before sign-in', (await textOf(accountPage, '.page-heading__sub')).includes('without an account'));
+
+    await accountPage.locator('[data-testid="auth-switch-signup"]').click();
+    await accountPage.waitForSelector('[data-testid="auth-signup"]');
+    await accountPage.fill('[data-testid="auth-name"]', 'Learner One');
+    await accountPage.fill('[data-testid="auth-email"]', 'learner@keystra.test');
+    await accountPage.fill('[data-testid="auth-password"]', 'keystra-pass-1');
+    await accountPage.fill('[data-testid="auth-confirm"]', 'keystra-pass-2');
+    await accountPage.locator('[data-testid="auth-signup"]').click();
+    await accountPage.waitForSelector('[data-testid="account-error"]');
+    check('Mismatched passwords are rejected locally before any request', (await textOf(accountPage, '[data-testid="account-error"]')).includes('do not match'));
+    await accountPage.fill('[data-testid="auth-confirm"]', 'keystra-pass-1');
+    await accountPage.locator('[data-testid="auth-signup"]').click();
+    await accountPage.waitForSelector('[data-testid="account-signed-in"]', { timeout: 10000 });
+    await waitForText(accountPage, '[data-testid="sync-status"]', 'All progress synced');
+    accountState = await getState(accountPage);
+    check(
+      'Registration signs the learner in with the account identity',
+      (await textOf(accountPage, '.account-identity__text h2')) === 'Learner One' &&
+        (await textOf(accountPage, '.account-identity__text')).includes('learner@keystra.test') &&
+        (await count(accountPage, '[data-testid="admin-link"]')) === 0,
+    );
+    const accountCookie = (await accountContext.cookies()).find((c) => c.name === 'keystra_session');
+    check(
+      'Session cookie is HttpOnly, SameSite=Lax and path-scoped',
+      Boolean(accountCookie) && accountCookie.httpOnly === true && accountCookie.sameSite === 'Lax' && accountCookie.path === '/',
+      JSON.stringify(accountCookie ? { httpOnly: accountCookie.httpOnly, sameSite: accountCookie.sameSite, path: accountCookie.path } : null),
+    );
+    const firstMe = await readMe(accountPage);
+    check(
+      'Session check returns the public user, progress and never a password hash',
+      firstMe?.authenticated === true &&
+        firstMe.user.email === 'learner@keystra.test' &&
+        firstMe.user.name === 'Learner One' &&
+        firstMe.user.isAdmin === false &&
+        !JSON.stringify(firstMe).includes('passwordHash') &&
+        firstMe.progress.sessions.length === 0,
+      JSON.stringify({ authenticated: firstMe?.authenticated, user: firstMe?.user }),
+    );
+
+    await accountPage.goto(`${BASE}#/lesson/tt-1`);
+    await accountPage.waitForSelector('[data-testid="start-lesson"]');
+    await accountPage.locator('[data-testid="start-lesson"]').click();
+    await accountPage.waitForSelector('[data-testid="typing-prompt"]');
+    const signedLessonDone = await typeUntilDone(accountPage, '[data-testid="prompt-card"]', '[data-testid="result-headline"]', 30000);
+    check('Learner completes the first lesson while signed in', signedLessonDone);
+    await accountPage.waitForSelector('[data-testid="result-headline"]');
+    await sleep(120);
+    const afterLesson = await getState(accountPage);
+    check(
+      'Signed-in lesson records local history and XP',
+      afterLesson.sessions.length === 1 &&
+        afterLesson.sessions[0].lessonId === 'tt-1' &&
+        afterLesson.xp > 0 &&
+        afterLesson.lessons['tt-1']?.completions === 1,
+      JSON.stringify({ xp: afterLesson.xp, sessions: afterLesson.sessions.length }),
+    );
+    const syncedDoc = await waitForCloud(accountPage, (p) => Array.isArray(p.sessions) && p.sessions.length === 1, 10000);
+    check(
+      'Lesson syncs automatically to the private cloud history',
+      syncedDoc !== null &&
+        syncedDoc.sessions.length === 1 &&
+        syncedDoc.sessions[0].lessonId === 'tt-1' &&
+        syncedDoc.xp === afterLesson.xp,
+      JSON.stringify({ sessions: syncedDoc?.sessions?.length, xp: syncedDoc?.xp, localXp: afterLesson.xp }),
+    );
+    check(
+      'Cloud progress stores the lesson record and profile but no device settings',
+      syncedDoc.lessons['tt-1']?.completions === 1 &&
+        syncedDoc.profile?.name === 'Learner One' &&
+        syncedDoc.profile?.activeCourse === 'touch' &&
+        Object.keys(syncedDoc.activity ?? {}).length > 0 &&
+        !('settings' in syncedDoc) &&
+        !('onboarded' in syncedDoc),
+      JSON.stringify({ profile: syncedDoc?.profile, keys: Object.keys(syncedDoc ?? {}) }),
+    );
+
+    await accountPage.goto(`${BASE}#/account`);
+    await accountPage.waitForSelector('[data-testid="account-signed-in"]');
+    await waitForText(accountPage, '[data-testid="sync-status"]', 'All progress synced');
+    const statsAfterSync = await accountPage.evaluate(() =>
+      Object.fromEntries(
+        Array.from(document.querySelectorAll('.account-stats > div')).map((el) => [
+          (el.querySelector('span')?.textContent || '').trim(),
+          (el.querySelector('strong')?.textContent || '').trim(),
+        ]),
+      ),
+    );
+    check(
+      'Account panel reports the synced stats',
+      statsAfterSync.Sessions === '1' &&
+        statsAfterSync['Lessons done'] === '1' &&
+        statsAfterSync.XP === afterLesson.xp.toLocaleString(),
+      JSON.stringify(statsAfterSync),
+    );
+    await accountPage.reload();
+    await accountPage.waitForSelector('[data-testid="account-signed-in"]');
+    await waitForText(accountPage, '[data-testid="sync-status"]', 'All progress synced');
+    const afterReload = await getState(accountPage);
+    check(
+      'Reload keeps the signed-in session and cloud-backed history',
+      afterReload.sessions.length === 1 &&
+        afterReload.xp === afterLesson.xp &&
+        (await textOf(accountPage, '.account-identity__text')).includes('Learner One'),
+      JSON.stringify({ sessions: afterReload.sessions.length, xp: afterReload.xp }),
+    );
+
+    // Second device: a locally-configured dark profile with no history signs in.
+    secondContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const SECOND_DEVICE_SEED = {
+      ...ONBOARDING_SKIP,
+      settings: { ...ONBOARDING_SKIP.settings, theme: 'dark' },
+    };
+    await secondContext.addInitScript((seed) => {
+      try {
+        if (!localStorage.getItem('keystra.v1')) localStorage.setItem('keystra.v1', seed);
+      } catch {
+        /* ignore */
+      }
+    }, JSON.stringify(SECOND_DEVICE_SEED));
+    const secondPage = await secondContext.newPage();
+    watch(secondPage, errors);
+
+    await secondPage.goto(`${BASE}#/account`);
+    await secondPage.waitForSelector('[data-testid="auth-signin"]');
+    check('Second device starts signed out with its dark local setup', (await secondPage.evaluate(() => document.documentElement.dataset.theme)) === 'dark');
+    await secondPage.fill('[data-testid="auth-email"]', 'learner@keystra.test');
+    await secondPage.fill('[data-testid="auth-password"]', 'keystra-pass-1');
+    await secondPage.locator('[data-testid="auth-signin"]').click();
+    await secondPage.waitForSelector('[data-testid="account-signed-in"]', { timeout: 10000 });
+    await waitForText(secondPage, '[data-testid="sync-status"]', 'All progress synced');
+    let secondState = await getState(secondPage);
+    check(
+      'Signing in on a second device adopts the cloud history',
+      secondState.sessions.length === 1 &&
+        secondState.sessions[0].lessonId === 'tt-1' &&
+        secondState.lessons['tt-1']?.completions === 1 &&
+        secondState.xp === afterLesson.xp &&
+        secondState.profile.name === 'Learner One',
+      JSON.stringify({ sessions: secondState.sessions.length, xp: secondState.xp, name: secondState.profile.name }),
+    );
+    check(
+      'Sign-in keeps device-local settings (dark, sound off, 15 min goal)',
+      secondState.settings.theme === 'dark' &&
+        secondState.settings.sound === false &&
+        secondState.settings.dailyGoalMin === 15 &&
+        secondState.settings.stopOnMistakes === true &&
+        secondState.profile.onboarded === true,
+      JSON.stringify(secondState.settings),
+    );
+
+    await secondPage.goto(`${BASE}#/setup`);
+    await secondPage.waitForSelector('.setup-page');
+    await secondPage.locator('[data-testid="path-option-flow"]').click();
+    await sleep(120);
+    check('Changing the active path updates local state', (await getState(secondPage)).profile.activeCourse === 'flow');
+    const flowDoc = await waitForCloud(secondPage, (p) => p.profile?.activeCourse === 'flow', 8000);
+    check('Preference change syncs the cloud profile path', flowDoc?.profile?.activeCourse === 'flow', JSON.stringify(flowDoc?.profile));
+
+    await secondPage.goto(`${BASE}#/account`);
+    await secondPage.waitForSelector('[data-testid="account-signed-in"]');
+    await secondPage.locator('[data-testid="auth-signout"]').click();
+    await secondPage.waitForSelector('[data-testid="auth-signin"]');
+    await sleep(80);
+    const signedOut = await getState(secondPage);
+    check(
+      'Signing out clears local learning history',
+      signedOut.sessions.length === 0 &&
+        Object.keys(signedOut.lessons).length === 0 &&
+        signedOut.xp === 0 &&
+        Object.keys(signedOut.gameBest).length === 0 &&
+        Object.keys(signedOut.keyErrors).length === 0,
+      JSON.stringify({ sessions: signedOut.sessions.length, xp: signedOut.xp }),
+    );
+    check(
+      'Signing out keeps local preferences, active path and onboarding',
+      signedOut.settings.theme === 'dark' &&
+        signedOut.settings.sound === false &&
+        signedOut.settings.dailyGoalMin === 15 &&
+        signedOut.profile.activeCourse === 'flow' &&
+        signedOut.profile.onboarded === true &&
+        signedOut.profile.name === '',
+      JSON.stringify({ settings: signedOut.settings, profile: signedOut.profile }),
+    );
+    check('Signing out clears the session cookie', (await secondContext.cookies()).every((c) => c.name !== 'keystra_session'));
+    const signedOutMe = await readMe(secondPage);
+    check('Server session is gone after sign-out', signedOutMe?.authenticated === false, JSON.stringify(signedOutMe));
+
+    // Register a second learner on the same browser.
+    await secondPage.locator('[data-testid="auth-switch-signup"]').click();
+    await secondPage.waitForSelector('[data-testid="auth-signup"]');
+    await secondPage.fill('[data-testid="auth-name"]', 'Learner Two');
+    await secondPage.fill('[data-testid="auth-email"]', 'learner2@keystra.test');
+    await secondPage.fill('[data-testid="auth-password"]', 'keystra-pass-2');
+    await secondPage.fill('[data-testid="auth-confirm"]', 'keystra-pass-2');
+    await secondPage.locator('[data-testid="auth-signup"]').click();
+    await secondPage.waitForSelector('[data-testid="account-signed-in"]', { timeout: 10000 });
+    await waitForText(secondPage, '[data-testid="sync-status"]', 'All progress synced');
+    const twoState = await getState(secondPage);
+    check(
+      'Second learner starts with an empty personal history',
+      twoState.sessions.length === 0 &&
+        Object.keys(twoState.lessons).length === 0 &&
+        twoState.xp === 0 &&
+        twoState.profile.name === 'Learner Two' &&
+        twoState.settings.theme === 'dark' &&
+        (await count(secondPage, '[data-testid="admin-link"]')) === 0,
+      JSON.stringify({ xp: twoState.xp, name: twoState.profile.name }),
+    );
+    const twoDoc = await readCloudProgress(secondPage);
+    check(
+      'Second learner’s cloud document is empty and isolated',
+      twoDoc?.sessions?.length === 0 &&
+        twoDoc?.xp === 0 &&
+        Object.keys(twoDoc?.lessons ?? {}).length === 0 &&
+        twoDoc?.profile?.name === 'Learner Two',
+      JSON.stringify({ sessions: twoDoc?.sessions?.length, xp: twoDoc?.xp }),
+    );
+    await secondPage.locator('[data-testid="auth-signout"]').click();
+    await secondPage.waitForSelector('[data-testid="auth-signin"]');
+    const afterTwoOut = await getState(secondPage);
+    check('Signing out the second learner clears their local history', afterTwoOut.sessions.length === 0 && afterTwoOut.xp === 0);
+
+    // Register the site admin (ADMIN_EMAILS=admin@keystra.test for this run).
+    await secondPage.locator('[data-testid="auth-switch-signup"]').click();
+    await secondPage.waitForSelector('[data-testid="auth-signup"]');
+    await secondPage.fill('[data-testid="auth-name"]', 'Site Admin');
+    await secondPage.fill('[data-testid="auth-email"]', 'admin@keystra.test');
+    await secondPage.fill('[data-testid="auth-password"]', 'admin-pass-123');
+    await secondPage.fill('[data-testid="auth-confirm"]', 'admin-pass-123');
+    await secondPage.locator('[data-testid="auth-signup"]').click();
+    await secondPage.waitForSelector('[data-testid="account-signed-in"]', { timeout: 10000 });
+    await waitForText(secondPage, '[data-testid="sync-status"]', 'All progress synced');
+    check(
+      'Admin account is recognised with an Admin badge and console link',
+      (await textOf(secondPage, '.account-admin-pill')).includes('Admin') && (await secondPage.locator('[data-testid="admin-link"]').isVisible()),
+      await textOf(secondPage, '.account-identity__text'),
+    );
+
+    await secondPage.locator('[data-testid="admin-link"]').click();
+    await secondPage.waitForSelector('[data-testid="admin-page"]');
+    await secondPage.waitForSelector('[data-testid="admin-total-users"]', { timeout: 10000 });
+    await waitForText(secondPage, '[data-testid="admin-total-users"]', '3');
+    check('Admin overview counts all three registered accounts', (await textOf(secondPage, '[data-testid="admin-total-users"]')) === '3');
+    check('Admin overview lists every learner row', (await count(secondPage, '[data-testid="admin-user-row"]')) === 3);
+    const adminRowsText = await secondPage.locator('[data-testid="admin-user-row"]').allInnerTexts();
+    const adminBadgeRow = secondPage.locator('[data-testid="admin-user-row"]', { hasText: 'admin@keystra.test' });
+    check(
+      'Admin rows show the Admin badge and all learner emails',
+      adminRowsText.some((t) => t.includes('Site Admin') && t.includes('admin@keystra.test')) &&
+        adminRowsText.some((t) => t.includes('Learner One') && t.includes('learner@keystra.test')) &&
+        adminRowsText.some((t) => t.includes('Learner Two') && t.includes('learner2@keystra.test')) &&
+        (await adminBadgeRow.locator('.admin-badge').textContent()).trim() === 'Admin' &&
+        (await count(secondPage, '.admin-badge')) === 1,
+      adminRowsText.join(' || '),
+    );
+
+    await secondPage.fill('[data-testid="admin-search"]', 'learner one');
+    await sleep(100);
+    check(
+      'Admin search filters the learner list',
+      (await count(secondPage, '[data-testid="admin-user-row"]')) === 1 && (await textOf(secondPage, '[data-testid="admin-user-row"]')).includes('learner@keystra.test'),
+    );
+    await secondPage.fill('[data-testid="admin-search"]', '');
+    await sleep(100);
+    check('Clearing admin search restores all learners', (await count(secondPage, '[data-testid="admin-user-row"]')) === 3);
+
+    await secondPage.locator('[data-testid="admin-user-row"]', { hasText: 'learner@keystra.test' }).click();
+    await secondPage.waitForSelector('[data-testid="admin-history"]', { timeout: 8000 });
+    await waitForText(secondPage, '[data-testid="admin-history"]', 'J, F & Space');
+    const historyOne = await textOf(secondPage, '[data-testid="admin-history"]');
+    check(
+      'Admin sees the learner’s synced session and lesson record',
+      historyOne.includes('Learner One') && (await count(secondPage, '.admin-session')) === 1 && (await count(secondPage, '.admin-lesson-list li')) === 1,
+      historyOne.slice(0, 180),
+    );
+    await secondPage.screenshot({ path: shot('admin-history-desktop.png'), fullPage: true });
+
+    await secondPage.locator('[data-testid="admin-user-row"]', { hasText: 'learner2@keystra.test' }).click();
+    await waitForText(secondPage, '[data-testid="admin-history"]', 'Learner Two');
+    await waitForText(secondPage, '[data-testid="admin-history"]', 'No practice sessions synced yet');
+    const historyTwo = await textOf(secondPage, '[data-testid="admin-history"]');
+    check(
+      'Switching learners replaces the history without stale session rows',
+      historyTwo.includes('Learner Two') &&
+        historyTwo.includes('No practice sessions synced yet') &&
+        !historyTwo.includes('J, F & Space') &&
+        (await count(secondPage, '.admin-session')) === 0 &&
+        (await count(secondPage, '.admin-lesson-list li')) === 0,
+      historyTwo.slice(0, 180),
+    );
+
+    const adminOverflow = [];
+    for (const [w, h] of [[1280, 900], [390, 844], [320, 640], [844, 390]]) {
+      await secondPage.setViewportSize({ width: w, height: h });
+      await sleep(180);
+      const ov = await secondPage.evaluate(() => ({ sw: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth), vw: window.innerWidth }));
+      if (ov.sw > ov.vw + 1) adminOverflow.push(`${w}x${h}: ${ov.sw}>${ov.vw}`);
+      if (w === 390) await secondPage.screenshot({ path: shot('m390-admin-signedin.png'), fullPage: true });
+    }
+    await secondPage.setViewportSize({ width: 1280, height: 900 });
+    check(
+      'Signed-in admin console has no horizontal overflow at 1280/390/320/844x390',
+      adminOverflow.length === 0,
+      adminOverflow.join(' | '),
+    );
+
+    // Admin signs out: the admin route must not call admin APIs.
+    await secondPage.goto(`${BASE}#/account`);
+    await secondPage.waitForSelector('[data-testid="account-signed-in"]');
+    await secondPage.locator('[data-testid="auth-signout"]').click();
+    await secondPage.waitForSelector('[data-testid="auth-signin"]');
+    const adminApiCalls = [];
+    secondPage.on('request', (req) => {
+      try {
+        const u = new URL(req.url());
+        if (u.pathname.startsWith('/api/admin/')) adminApiCalls.push(u.pathname + u.search);
+      } catch {
+        /* ignore */
+      }
+    });
+    await secondPage.goto(`${BASE}#/admin`);
+    await secondPage.waitForSelector('[data-testid="admin-unauthenticated"]');
+    await sleep(250);
+    check(
+      'Signed-out admin route asks for sign-in without calling the admin API',
+      adminApiCalls.length === 0 && (await count(secondPage, '[data-testid="admin-total-users"]')) === 0 && (await count(secondPage, '[data-testid="admin-forbidden"]')) === 0,
+      adminApiCalls.join(', '),
+    );
+
+    // A regular learner signing in gets the forbidden state with zero admin calls.
+    await secondPage.goto(`${BASE}#/account`);
+    await secondPage.waitForSelector('[data-testid="auth-signin"]');
+    await secondPage.fill('[data-testid="auth-email"]', 'learner@keystra.test');
+    await secondPage.fill('[data-testid="auth-password"]', 'keystra-pass-1');
+    await secondPage.locator('[data-testid="auth-signin"]').click();
+    await secondPage.waitForSelector('[data-testid="account-signed-in"]', { timeout: 10000 });
+    await waitForText(secondPage, '[data-testid="sync-status"]', 'All progress synced');
+    const backState = await getState(secondPage);
+    check(
+      'Learner One signing back in restores their cloud history and path',
+      backState.sessions.length === 1 && backState.xp === afterLesson.xp && backState.profile.activeCourse === 'flow' && backState.settings.theme === 'dark',
+      JSON.stringify({ sessions: backState.sessions.length, xp: backState.xp, path: backState.profile.activeCourse }),
+    );
+    adminApiCalls.length = 0;
+    await secondPage.goto(`${BASE}#/admin`);
+    await secondPage.waitForSelector('[data-testid="admin-forbidden"]');
+    await sleep(250);
+    check(
+      'Non-admin learner sees the forbidden state without any admin API request or totals',
+      adminApiCalls.length === 0 &&
+        (await count(secondPage, '[data-testid="admin-totals"]')) === 0 &&
+        (await count(secondPage, '[data-testid="admin-unauthenticated"]')) === 0,
+      adminApiCalls.join(', '),
+    );
+
+    await secondPage.goto(`${BASE}#/account`);
+    await secondPage.waitForSelector('[data-testid="account-signed-in"]');
+    const accountOverflow = [];
+    for (const [w, h] of [[1280, 900], [390, 844], [320, 640], [844, 390]]) {
+      await secondPage.setViewportSize({ width: w, height: h });
+      await sleep(180);
+      const ov = await secondPage.evaluate(() => ({ sw: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth), vw: window.innerWidth }));
+      if (ov.sw > ov.vw + 1) accountOverflow.push(`${w}x${h}: ${ov.sw}>${ov.vw}`);
+      if (w === 390) await secondPage.screenshot({ path: shot('m390-account-signedin.png'), fullPage: true });
+    }
+    await secondPage.setViewportSize({ width: 1280, height: 900 });
+    check(
+      'Signed-in Account page has no horizontal overflow at 1280/390/320/844x390',
+      accountOverflow.length === 0,
+      accountOverflow.join(' | '),
+    );
+
+    await secondPage.goto(`${BASE}#/setup`);
+    await secondPage.waitForSelector('.setup-page');
+    check(
+      'Setup shows the signed-in cloud state and learner email',
+      (await textOf(secondPage, '.lock-pill')).includes('Local + cloud') &&
+        (await textOf(secondPage, '.privacy-sync-row')).includes('learner@keystra.test') &&
+        (await textOf(secondPage, '[data-testid="setup-account-link"]')).includes('Manage account'),
+      await textOf(secondPage, '.privacy-sync-row'),
+    );
+    await secondPage.locator('[data-testid="setup-account-link"]').click();
+    await secondPage.waitForSelector('[data-testid="account-signed-in"]');
+    check('Setup account link opens the signed-in Account page', (await secondPage.evaluate(() => window.location.hash)) === '#/account');
+
+    await secondPage.goto(`${BASE}#/setup`);
+    await secondPage.waitForSelector('.setup-page');
+    await secondPage.locator('[data-testid="open-reset"]').click();
+    await secondPage.waitForSelector('[data-testid="confirm-reset"]');
+    const confirmCopy = await textOf(secondPage, '.confirm-box');
+    check(
+      'Signed-in reset copy warns that cloud history will be deleted',
+      confirmCopy.includes('Reset local and cloud history?') && confirmCopy.includes('deletes your synced cloud history'),
+      confirmCopy,
+    );
+    await secondPage.locator('[data-testid="confirm-reset"]').click();
+    await secondPage.waitForSelector('.onboarding');
+    await sleep(250);
+    const afterReset = await getState(secondPage);
+    check(
+      'Signed-in reset clears local progress and restores default settings and onboarding',
+      afterReset.xp === 0 &&
+        afterReset.sessions.length === 0 &&
+        Object.keys(afterReset.lessons).length === 0 &&
+        Object.keys(afterReset.gameBest).length === 0 &&
+        afterReset.settings.theme === 'light' &&
+        afterReset.settings.stopOnMistakes === true &&
+        afterReset.settings.dailyGoalMin === 10 &&
+        afterReset.profile.onboarded === false,
+      JSON.stringify({ xp: afterReset.xp, settings: afterReset.settings, onboarded: afterReset.profile.onboarded }),
+    );
+    await sleep(1100); // let any debounced auto-sync fire so stale data would show up
+    const clearedDoc = await readCloudProgress(secondPage);
+    const afterResetMe = await readMe(secondPage);
+    check(
+      'Signed-in reset deletes the cloud history and keeps the session',
+      clearedDoc !== null &&
+        clearedDoc.xp === 0 &&
+        clearedDoc.sessions.length === 0 &&
+        Object.keys(clearedDoc.lessons).length === 0 &&
+        afterResetMe?.authenticated === true &&
+        (await secondContext.cookies()).some((c) => c.name === 'keystra_session'),
+      JSON.stringify({ xp: clearedDoc?.xp, sessions: clearedDoc?.sessions?.length }),
+    );
+    await accountContext.close();
+    await secondContext.close();
+    secondContext = undefined;
+
+    /* ------------------------------------------------------------------ */
+    /* 16. Static GitHub Pages build (no backend, zero /api requests)      */
+    /* ------------------------------------------------------------------ */
+    section('Static GitHub Pages build (no backend)');
+    pagesContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await pagesContext.addInitScript((seed) => {
+      try {
+        if (!localStorage.getItem('keystra.v1')) localStorage.setItem('keystra.v1', seed);
+      } catch {
+        /* ignore */
+      }
+    }, JSON.stringify(ONBOARDING_SKIP));
+    const PAGES_ORIGIN = 'https://chavansrikar.github.io';
+    const PAGES_URL = `${PAGES_ORIGIN}/keystra/`;
+    const DIST_DIR = path.join(ROOT, 'dist');
+    const MIME = {
+      '.html': 'text/html; charset=utf-8',
+      '.js': 'text/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.png': 'image/png',
+      '.woff2': 'font/woff2',
+      '.json': 'application/json',
+      '.webmanifest': 'application/manifest+json',
+      '.ico': 'image/x-icon',
+      '.txt': 'text/plain; charset=utf-8',
+    };
+    const servedFiles = [];
+    const missingFiles = [];
+    const externalRequests = [];
+    await pagesContext.route('**/*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== PAGES_ORIGIN) {
+        externalRequests.push(url.href);
+        await route.abort();
+        return;
+      }
+      let rel = decodeURIComponent(url.pathname);
+      if (rel === '/keystra' || rel === '/keystra/') rel = '';
+      else if (rel.startsWith('/keystra/')) rel = rel.slice('/keystra/'.length);
+      else {
+        missingFiles.push(url.pathname);
+        await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
+        return;
+      }
+      const filePath = path.join(DIST_DIR, rel || 'index.html');
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        missingFiles.push(url.pathname);
+        await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
+        return;
+      }
+      servedFiles.push(`/${rel || 'index.html'}`);
+      await route.fulfill({
+        status: 200,
+        contentType: MIME[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream',
+        body: fs.readFileSync(filePath),
+      });
+    });
+    const pagesPage = await pagesContext.newPage();
+    const pagesApiRequests = [];
+    pagesPage.on('request', (req) => {
+      if (req.url().includes('/api/')) pagesApiRequests.push(req.url());
+    });
+    watch(pagesPage, errors);
+
+    await pagesPage.goto(`${PAGES_URL}#/account`);
+    await pagesPage.waitForSelector('[data-testid="account-unavailable"]');
+    const unavailableCopy = await textOf(pagesPage, '[data-testid="account-unavailable"]');
+    const accountUnavailableHref = await pagesPage.locator('[data-testid="account-unavailable"] a').getAttribute('href');
+    check(
+      'Static build explains that accounts need the hosted app',
+      unavailableCopy.includes('static build') &&
+        accountUnavailableHref === 'https://keystra-typing.vercel.app/#/account' &&
+        (await count(pagesPage, '[data-testid="auth-signin"]')) === 0,
+      unavailableCopy.slice(0, 160),
+    );
+    await pagesPage.goto(`${PAGES_URL}#/admin`);
+    await pagesPage.waitForSelector('[data-testid="admin-unavailable"]');
+    const adminUnavailableCopy = await textOf(pagesPage, '[data-testid="admin-unavailable"]');
+    const adminUnavailableHref = await pagesPage.locator('[data-testid="admin-unavailable"] a').getAttribute('href');
+    check(
+      'Static build shows the admin console unavailable state',
+      adminUnavailableCopy.includes('hosted app') && adminUnavailableHref === 'https://keystra-typing.vercel.app/#/admin',
+      adminUnavailableCopy.slice(0, 160),
+    );
+    await pagesPage.goto(`${PAGES_URL}#/lessons`);
+    await pagesPage.waitForSelector('.lessons-page');
+    check(
+      'Static build still renders the lessons dashboard',
+      (await pagesPage.locator('[data-testid="hero-cta"]').isVisible()) && (await count(pagesPage, '.lessons-page')) === 1,
+    );
+    await pagesPage.goto(`${PAGES_URL}#/lesson/tt-1`);
+    await pagesPage.waitForSelector('[data-testid="start-lesson"]');
+    await pagesPage.keyboard.press('Enter');
+    await pagesPage.waitForSelector('[data-testid="typing-prompt"]');
+    const pagesPrompt = await readPrompt(pagesPage, '[data-testid="prompt-card"]');
+    check('Keyboard-first start works on the static build', pagesPrompt?.index === 0 && pagesPrompt?.text === tt1FirstLine, JSON.stringify(pagesPrompt));
+    await sleep(250);
+    check('Static build never calls /api', pagesApiRequests.length === 0, pagesApiRequests.join(', '));
+    check(
+      'Static build loads every asset from the GitHub Pages subpath',
+      missingFiles.length === 0 &&
+        externalRequests.length === 0 &&
+        servedFiles.includes('/index.html') &&
+        servedFiles.some((f) => f.startsWith('/assets/')),
+      JSON.stringify({ missing: missingFiles, external: externalRequests, sample: servedFiles.slice(0, 6) }),
+    );
+    await pagesContext.close();
+    pagesContext = undefined;
+
+    /* ------------------------------------------------------------------ */
     /* Final error budget                                                  */
     /* ------------------------------------------------------------------ */
     section('Runtime health');
     check('Zero page, console and network errors across the whole run', errors.length === 0, errors.slice(0, 6).join(' | '));
   } finally {
+    await keyContext?.close().catch(() => {});
     await context?.close().catch(() => {});
+    await secondContext?.close().catch(() => {});
+    await pagesContext?.close().catch(() => {});
     await browser.close().catch(() => {});
     await server.close().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 }
 

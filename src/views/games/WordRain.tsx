@@ -5,8 +5,10 @@ import { computeMetrics } from '../../lib/metrics';
 import { soundError, soundKey, soundLifeLost, soundPop, soundSuccess } from '../../lib/sound';
 import { scrollToTop } from '../../lib/typing';
 import { useTypingInput } from '../../lib/useTypingInput';
+import { useIntroStartKey } from '../../lib/useIntroStartKey';
 import { useApp } from '../../state';
 import { Icon } from '../../components/Icon';
+import { StartHint } from '../../components/StartHint';
 import { ThemeToggle } from '../../components/Shell';
 
 type Phase = 'intro' | 'running' | 'paused' | 'result';
@@ -337,6 +339,11 @@ export function WordRain() {
     onEscape: pauseGame,
   });
 
+  useIntroStartKey({
+    active: phase === 'intro',
+    onStart: () => startGame(),
+  });
+
   // Main game loop: moves words, spawns new ones, handles misses and the clock.
   useEffect(() => {
     if (phase !== 'running') return;
@@ -506,6 +513,7 @@ export function WordRain() {
                 </button>
                 <span className="lesson-intro__meta">60 seconds · 3 lives · score target {meta.targetScore}</span>
               </div>
+              <StartHint />
               <p className="lesson-intro__stop-note">
                 <Icon name="gamepad" size={15} />
                 Physical or USB keyboard? Just start typing. Phone keyboard? Tap the board once to bring it up. Press Esc to pause.

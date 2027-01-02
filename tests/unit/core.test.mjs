@@ -13,7 +13,7 @@ const server = await createServer({
   appType: 'custom',
 });
 const load = async (path) => server.ssrLoadModule(path);
-const [catalog, metrics, scoring, games, storage, router, stats, typing] = await Promise.all([
+const [catalog, metrics, scoring, games, storage, router, stats, typing, cloud, intro] = await Promise.all([
   load('/src/data/catalog.ts'),
   load('/src/lib/metrics.ts'),
   load('/src/lib/scoring.ts'),
@@ -22,8 +22,10 @@ const [catalog, metrics, scoring, games, storage, router, stats, typing] = await
   load('/src/lib/router.ts'),
   load('/src/lib/stats.ts'),
   load('/src/lib/typing.ts'),
+  load('/src/lib/cloud.ts'),
+  load('/src/lib/useIntroStartKey.ts'),
 ]);
-const mods = { catalog, metrics, scoring, games, storage, router, stats, typing };
+const mods = { catalog, metrics, scoring, games, storage, router, stats, typing, cloud, intro };
 
 after(async () => {
   await server?.close();
@@ -458,6 +460,8 @@ describe('router', () => {
     assert.deepEqual(parseHash('#/game/key-pop'), { name: 'game', gameId: 'key-pop' });
     assert.deepEqual(parseHash('#/progress'), { name: 'progress' });
     assert.deepEqual(parseHash('#/setup'), { name: 'setup' });
+    assert.deepEqual(parseHash('#/account'), { name: 'account' });
+    assert.deepEqual(parseHash('#/admin'), { name: 'admin' });
   });
 
   test('rejects unknown ids and malformed params', () => {
@@ -486,6 +490,8 @@ describe('router', () => {
       { name: 'game', gameId: 'word-rain' },
       { name: 'progress' },
       { name: 'setup' },
+      { name: 'account' },
+      { name: 'admin' },
     ];
     for (const route of routes) {
       assert.deepEqual(parseHash(routeToHash(route)), route);
@@ -625,6 +631,192 @@ describe('typing helpers', () => {
     assert.equal(typing.average([2, 4, 6]), 4);
     assert.equal(typing.clamp(12, 0, 10), 10);
     assert.equal(typing.clamp(-3, 0, 10), 0);
+  });
+});
+
+describe('cloud helpers', () => {
+  const { cloudSnapshot, hasMeaningfulProgress, cloudHasHistory, adoptCloudProgress } = mods.cloud;
+
+  function cloudDoc(overrides = {}) {
+    return {
+      userId: 'user-1',
+      createdAt: 1000,
+      updatedAt: 2000,
+      xp: 120,
+      lessons: { 'tt-1': { stars: 2, bestWpm: 31, bestAccuracy: 97, completions: 1, lastAt: 1500, lastWpm: 31 } },
+      sessions: [
+        makeSession({ id: 'old', timestamp: 1000 }),
+        makeSession({ id: 'new', timestamp: 2000 }),
+      ],
+      activity: { '2027-01-01': 90 },
+      keyErrors: { f: 3 },
+      gameBest: { 'key-pop': { score: 300, wpm: 40, accuracy: 92, at: 1900 } },
+      profile: { name: 'Cloud Ava', activeCourse: 'flow', joinedAt: 500 },
+      ...overrides,
+    };
+  }
+
+  test('cloudSnapshot exports only the learning record', () => {
+    const local = freshState(5000);
+    local.profile = { name: '  Ava  ', onboarded: true, activeCourse: 'symbols', joinedAt: 5000 };
+    local.settings = { sound: false, showKeyboard: false, stopOnMistakes: false, dailyGoalMin: 30, theme: 'dark' };
+    local.xp = 123.4;
+    local.lessons['tt-1'] = { stars: 3, bestWpm: 40, bestAccuracy: 99, completions: 2, lastAt: 1500, lastWpm: 38 };
+    local.sessions = [makeSession({ id: 's1', timestamp: 1500 })];
+    local.activity = { '2027-01-01': 60 };
+    local.keyErrors = { a: 2 };
+    local.gameBest = { 'word-rain': { score: 320, wpm: 35, accuracy: 94, at: 1600 } };
+
+    const snap = cloudSnapshot(local);
+    assert.equal(snap.xp, 123);
+    assert.equal(snap.profile.name, 'Ava');
+    assert.equal(snap.profile.activeCourse, 'symbols');
+    assert.equal(snap.profile.joinedAt, 5000);
+    assert.equal(snap.sessions.length, 1);
+    assert.deepEqual(snap.keyErrors, { a: 2 });
+    assert.equal(snap.settings, undefined);
+    assert.equal(snap.onboarded, undefined);
+
+    // Snapshot is detached from the live state object.
+    local.lessons['tt-1'].stars = 0;
+    assert.equal(snap.lessons['tt-1'].stars, 3);
+
+    // Long names are trimmed to the 40-character server limit and negative XP clamps.
+    const long = freshState(1);
+    long.profile.name = 'x'.repeat(80);
+    long.xp = -50;
+    const clamped = cloudSnapshot(long);
+    assert.equal(clamped.profile.name.length, 40);
+    assert.equal(clamped.xp, 0);
+
+    // The session list is capped at 500 like the store.
+    const many = freshState(1);
+    many.sessions = Array.from({ length: 540 }, (_, i) => makeSession({ id: `s-${i}`, timestamp: i }));
+    assert.equal(cloudSnapshot(many).sessions.length, 500);
+  });
+
+  test('meaningful progress and cloud history detectors', () => {
+    const local = freshState(1);
+    assert.equal(hasMeaningfulProgress(local), false);
+    assert.equal(cloudHasHistory(cloudDoc({ xp: 0, sessions: [], lessons: {}, gameBest: {} })), false);
+    assert.equal(cloudHasHistory(cloudDoc()), true);
+
+    for (const mutate of [
+      (s) => (s.xp = 10),
+      (s) => s.sessions.push(makeSession({})),
+      (s) => (s.lessons['tt-1'] = { stars: 1, bestWpm: 10, bestAccuracy: 90, completions: 1, lastAt: 1, lastWpm: 10 }),
+      (s) => (s.gameBest['key-pop'] = { score: 100, wpm: 20, accuracy: 90, at: 1 }),
+      (s) => (s.activity['2027-01-01'] = 30),
+    ]) {
+      const s = freshState(1);
+      mutate(s);
+      assert.equal(hasMeaningfulProgress(s), true);
+    }
+
+    // Activity alone is not enough for "history" on the cloud doc (no sessions/games/lessons).
+    assert.equal(cloudHasHistory(cloudDoc({ xp: 0, sessions: [], lessons: {}, gameBest: {}, activity: { '2027-01-01': 60 } })), false);
+    assert.equal(cloudHasHistory(cloudDoc({ xp: 0, sessions: [], lessons: {}, activity: {}, gameBest: { 'word-rain': { score: 1, wpm: 1, accuracy: 1, at: 1 } } })), true);
+  });
+
+  test('adoptCloudProgress keeps device settings and cloud learning data', () => {
+    const local = freshState(9999);
+    local.profile = { name: 'Local Name', onboarded: false, activeCourse: 'code', joinedAt: 9999 };
+    local.settings = { sound: false, showKeyboard: false, stopOnMistakes: false, dailyGoalMin: 30, theme: 'dark' };
+    local.xp = 999;
+    local.sessions = [makeSession({ id: 'local-only', timestamp: 8000 })];
+
+    const cloud = cloudDoc();
+    const adopted = adoptCloudProgress(cloud, { id: 'u1', email: 'a@b.test', name: 'Account Name', createdAt: 1, isAdmin: false }, local);
+
+    assert.deepEqual(adopted.settings, local.settings);
+    assert.equal(adopted.xp, 120);
+    assert.deepEqual(adopted.lessons, cloud.lessons);
+    assert.deepEqual(adopted.keyErrors, cloud.keyErrors);
+    assert.deepEqual(adopted.gameBest, cloud.gameBest);
+    assert.deepEqual(adopted.activity, cloud.activity);
+    // Sessions arrive sorted newest-first and replace local-only history.
+    assert.deepEqual(adopted.sessions.map((s) => s.id), ['new', 'old']);
+    // Cloud profile wins, activeCourse is validated, cloud joinedAt is kept.
+    assert.equal(adopted.profile.name, 'Cloud Ava');
+    assert.equal(adopted.profile.activeCourse, 'flow');
+    assert.equal(adopted.profile.joinedAt, 500);
+    // Cloud history is enough to treat onboarding as done.
+    assert.equal(adopted.profile.onboarded, true);
+    // Returned document is detached from the cloud response.
+    adopted.lessons['tt-1'].stars = 1;
+    assert.equal(cloud.lessons['tt-1'].stars, 2);
+
+    // Empty cloud doc: local settings/path/name/joinedAt fill in, onboarding stays false.
+    const emptyCloud = cloudDoc({
+      xp: 0,
+      lessons: {},
+      sessions: [],
+      activity: {},
+      keyErrors: {},
+      gameBest: {},
+      profile: { name: '', activeCourse: 'not-a-course', joinedAt: 0 },
+    });
+    const freshLocal = freshState(777);
+    freshLocal.profile.name = 'Local';
+    freshLocal.profile.activeCourse = 'symbols';
+    const emptyAdopted = adoptCloudProgress(emptyCloud, { id: 'u1', email: 'a@b.test', name: 'Account Name', createdAt: 1, isAdmin: false }, freshLocal);
+    assert.equal(emptyAdopted.profile.name, 'Local');
+    assert.equal(emptyAdopted.profile.activeCourse, 'symbols');
+    assert.equal(emptyAdopted.profile.joinedAt, 777);
+    assert.equal(emptyAdopted.profile.onboarded, false);
+    assert.equal(emptyAdopted.sessions.length, 0);
+
+    // Account name is the last fallback, and the explicit onboarded option wins.
+    freshLocal.profile.name = '';
+    const named = adoptCloudProgress(emptyCloud, { id: 'u1', email: 'a@b.test', name: 'Account Name', createdAt: 1, isAdmin: false }, freshLocal, { onboarded: true });
+    assert.equal(named.profile.name, 'Account Name');
+    assert.equal(named.profile.onboarded, true);
+
+    // Incoming sessions are capped at 500 and sorted.
+    const many = Array.from({ length: 520 }, (_, i) => makeSession({ id: `c-${i}`, timestamp: i }));
+    const capped = adoptCloudProgress(cloudDoc({ sessions: many }), { id: 'u1', email: 'a@b.test', name: '', createdAt: 1, isAdmin: false }, freshLocal);
+    assert.equal(capped.sessions.length, 500);
+    assert.equal(capped.sessions[0].id, 'c-519');
+  });
+});
+
+describe('keyboard-first intro start', () => {
+  const { decideIntroKey } = mods.intro;
+
+  test('ignores modifiers, repeats, composition, editable fields and non-printable keys', () => {
+    assert.equal(decideIntroKey({ key: 'a', blocked: true }).type, 'ignore');
+    assert.equal(decideIntroKey({ key: 'a', repeat: true }).type, 'ignore');
+    assert.equal(decideIntroKey({ key: 'a', isComposing: true }).type, 'ignore');
+    assert.equal(decideIntroKey({ key: 'a', keyCode: 229 }).type, 'ignore');
+    assert.equal(decideIntroKey({ key: 'a', ctrlKey: true }).type, 'ignore');
+    assert.equal(decideIntroKey({ key: 'a', metaKey: true }).type, 'ignore');
+    assert.equal(decideIntroKey({ key: 'a', altKey: true }).type, 'ignore');
+    assert.equal(decideIntroKey({ key: 'Enter', targetEditable: true }).type, 'ignore');
+    assert.equal(decideIntroKey({ key: 'a', targetTag: 'INPUT', targetEditable: true }).type, 'ignore');
+    for (const key of ['Escape', 'Tab', 'ArrowLeft', 'Backspace', 'Shift', 'F5', 'Unidentified', '', 'Dead']) {
+      assert.equal(decideIntroKey({ key }).type, 'ignore', key);
+    }
+  });
+
+  test('Enter and Space start from the page, but stay native on focused controls', () => {
+    assert.deepEqual(decideIntroKey({ key: 'Enter' }), { type: 'start' });
+    assert.deepEqual(decideIntroKey({ key: ' ' }), { type: 'start' });
+    assert.deepEqual(decideIntroKey({ key: 'Enter', targetInteractive: true }), { type: 'native' });
+    assert.deepEqual(decideIntroKey({ key: ' ', targetInteractive: true }), { type: 'native' });
+    assert.deepEqual(decideIntroKey({ key: ' ', targetTag: 'BUTTON', targetInteractive: true }), { type: 'native' });
+  });
+
+  test('printable keys start the activity and consume a matching first character', () => {
+    assert.deepEqual(decideIntroKey({ key: 'a' }), { type: 'start' });
+    assert.deepEqual(decideIntroKey({ key: 'a', firstChar: 'a' }), { type: 'start', initialChar: 'a' });
+    assert.deepEqual(decideIntroKey({ key: 'a', firstChar: 'f' }), { type: 'start' });
+    assert.deepEqual(decideIntroKey({ key: 'A', shiftKey: true, firstChar: 'A' }), { type: 'start', initialChar: 'A' });
+    assert.deepEqual(decideIntroKey({ key: 'A', shiftKey: true, firstChar: 'a' }), { type: 'start' });
+    assert.deepEqual(decideIntroKey({ key: ' ', firstChar: ' ' }), { type: 'start', initialChar: ' ' });
+    assert.deepEqual(decideIntroKey({ key: '{', firstChar: '{' }), { type: 'start', initialChar: '{' });
+    assert.deepEqual(decideIntroKey({ key: 'a', firstChar: null }), { type: 'start' });
+    // Printable typing still starts even when a button happens to have focus.
+    assert.deepEqual(decideIntroKey({ key: 'f', targetTag: 'BUTTON', targetInteractive: true }), { type: 'start' });
   });
 });
 

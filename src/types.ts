@@ -128,6 +128,8 @@ export interface AppState {
 
 export type TestCategory = 'everyday' | 'passages' | 'numbers';
 export type GameId = 'word-rain' | 'key-pop';
+export type AuthStatus = 'checking' | 'unavailable' | 'anonymous' | 'authenticated';
+export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'error';
 
 export interface LessonResultSummary {
   xpGain: number;
@@ -165,4 +167,6 @@ export type Route =
   | { name: 'game'; gameId: GameId }
   | { name: 'progress' }
   | { name: 'setup' }
+  | { name: 'account' }
+  | { name: 'admin' }
   | { name: 'notfound' };
