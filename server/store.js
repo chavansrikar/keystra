@@ -74,6 +74,31 @@ function etagOf(text) {
   return `"${crypto.createHash('sha256').update(text).digest('base64url')}"`;
 }
 
+/**
+ * Compressed private Blob GETs return a weak ETag (`W/"…"`) while conditional
+ * writes expect the strong form (`"…"`). Strip the weakness prefix so ifMatch
+ * matches the stored entity tag.
+ */
+export function normalizeBlobEtag(etag) {
+  if (typeof etag !== 'string') return '';
+  return etag.trim().replace(/^W\//, '');
+}
+
+/**
+ * Vercel Blob surfaces create-only collisions ("This blob already exists…")
+ * and ETag mismatches as SDK errors; @vercel/blob only types the latter. Treat
+ * both (plus 409/412 responses) as one retryable conflict.
+ */
+export function isBlobConflict(error) {
+  if (error instanceof BlobPreconditionFailedError) return true;
+  if (!error || typeof error !== 'object') return false;
+  if (error.name === 'BlobPreconditionFailedError') return true;
+  const status = Number(error.status ?? error.statusCode);
+  if (status === 409 || status === 412) return true;
+  const message = typeof error.message === 'string' ? error.message : '';
+  return /blob already exists|precondition failed|etag mismatch/i.test(message);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Filesystem adapter (local dev, tests)                                      */
 /* -------------------------------------------------------------------------- */
@@ -185,7 +210,8 @@ class BlobStore {
     } catch {
       return null;
     }
-    return { data, etag: result.blob?.etag || etagOf(text) };
+    const etag = normalizeBlobEtag(result.blob?.etag) || etagOf(text);
+    return { data, etag };
   }
 
   async put(key, value, options = {}) {
@@ -207,11 +233,9 @@ class BlobStore {
     }
     try {
       const result = await blobPut(key, body, putOptions);
-      return { etag: result.etag || etagOf(body) };
+      return { etag: normalizeBlobEtag(result.etag) || etagOf(body) };
     } catch (error) {
-      if (error instanceof BlobPreconditionFailedError || error?.name === 'BlobPreconditionFailedError') {
-        throw new StoreConflictError();
-      }
+      if (isBlobConflict(error)) throw new StoreConflictError();
       throw error;
     }
   }

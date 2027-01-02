@@ -8,6 +8,8 @@ import {
   StoreConflictError,
   assertStoreKey,
   createStore,
+  isBlobConflict,
+  normalizeBlobEtag,
   sha256Hex,
   storeKeys,
   storeMode,
@@ -74,6 +76,23 @@ describe('store', () => {
     assert.equal(storeMode({ KEYSTRA_STORE: 'blob' }), 'blob');
     assert.equal(storeMode({ BLOB_READ_WRITE_TOKEN: 'vercel_blob_rw_x' }), 'blob');
     assert.equal(storeMode({ BLOB_READ_WRITE_TOKEN: 'x', KEYSTRA_STORE: 'filesystem' }), 'filesystem');
+  });
+
+  test('blob weak etags are normalized and blob conflicts are classified', () => {
+    assert.equal(normalizeBlobEtag('W/"abc123"'), '"abc123"');
+    assert.equal(normalizeBlobEtag('"abc123"'), '"abc123"');
+    assert.equal(normalizeBlobEtag('  W/"abc123" '), '"abc123"');
+    assert.equal(normalizeBlobEtag(undefined), '');
+    assert.equal(normalizeBlobEtag(null), '');
+    assert.equal(
+      isBlobConflict(new Error('Vercel Blob: This blob already exists, use `allowOverwrite: true` if you want to overwrite it.')),
+      true,
+    );
+    assert.equal(isBlobConflict(new Error('Vercel Blob: Precondition failed: ETag mismatch.')), true);
+    assert.equal(isBlobConflict(Object.assign(new Error('conflict'), { status: 409 })), true);
+    assert.equal(isBlobConflict(Object.assign(new Error('conflict'), { statusCode: 412 })), true);
+    assert.equal(isBlobConflict(new Error('fetch failed')), false);
+    assert.equal(isBlobConflict(null), false);
   });
 
   test('filesystem store supports create-only, ifMatch updates, delete and list', async () => {
